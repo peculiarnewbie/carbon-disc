@@ -103,9 +103,28 @@ pub struct Coordinator {
 impl Coordinator {
     #[must_use]
     pub fn spawn(engine: Arc<dyn MediaEngine>) -> Self {
+        Self::spawn_with_notify(engine, || {})
+    }
+
+    /// Like [`Coordinator::spawn`], calling `notify` after each event is queued so a UI that
+    /// sleeps while idle knows to come and read it.
+    #[must_use]
+    pub fn spawn_with_notify(
+        engine: Arc<dyn MediaEngine>,
+        notify: impl Fn() + Send + 'static,
+    ) -> Self {
         let (command_tx, command_rx) = mpsc::channel();
+        let (inner_tx, inner_rx) = mpsc::channel();
         let (event_tx, event_rx) = mpsc::channel();
-        thread::spawn(move || run(engine, command_rx, event_tx));
+        thread::spawn(move || run(engine, command_rx, inner_tx));
+        thread::spawn(move || {
+            for event in inner_rx {
+                if event_tx.send(event).is_err() {
+                    break;
+                }
+                notify();
+            }
+        });
         Self {
             commands: command_tx,
             events: event_rx,

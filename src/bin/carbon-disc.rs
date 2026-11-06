@@ -14,6 +14,10 @@ struct Args {
     /// Print encoders that FFmpeg can initialize on this machine and exit.
     #[arg(long)]
     capabilities: bool,
+    /// Flags for the Rune UI framework after `--`, such as `-- --snap out.png` to render the
+    /// window headless.
+    #[arg(last = true)]
+    rune: Vec<String>,
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -34,17 +38,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         return Ok(());
     }
-    let options = eframe::NativeOptions {
-        viewport: eframe::egui::ViewportBuilder::default()
-            .with_title("Carbon Disc")
-            .with_inner_size([1360.0, 900.0])
-            .with_min_inner_size([960.0, 600.0]),
-        ..Default::default()
-    };
-    eframe::run_native(
-        "Carbon Disc",
-        options,
-        Box::new(move |context| Ok(Box::new(carbon_disc::gui::App::new(context, args.path)))),
-    )?;
+    carbon_disc::gui::run(args.path, args.rune);
     Ok(())
 }
