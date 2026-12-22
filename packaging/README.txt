@@ -4,9 +4,10 @@ Quick start
   Extract anywhere and run carbon-disc (or carbon-disc.exe). FFmpeg ships
   beside the app, so nothing else is needed.
 
-  macOS: this build is not code-signed, so the first time you open it,
-  right-click carbon-disc and choose Open. It is an x86_64 build and runs
-  natively on Intel Macs and through Rosetta on Apple Silicon.
+  macOS: this build is not code-signed. If macOS blocks it the first time,
+  open System Settings > Privacy & Security and choose Open Anyway. It is an
+  x86_64 build and runs natively on Intel Macs and through Rosetta on Apple
+  Silicon.
 
   To build from source or report issues:
   https://github.com/peculiarnewbie/carbon-disc

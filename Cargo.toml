@@ -4,7 +4,7 @@ version = "0.1.5"
 edition = "2024"
 license = "MIT"
 description = "A friendly, open-source video transcoder powered by FFmpeg"
-repository = "https://github.com/carbon-disc/carbon-disc"
+repository = "https://github.com/peculiarnewbie/carbon-disc"
 
 [dependencies]
 clap = { version = "4.6", features = ["derive"] }

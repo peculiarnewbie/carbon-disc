@@ -56,7 +56,8 @@ Prebuilt downloads for Linux, Windows, and macOS are on the
 **slim** builds are small and do not include FFmpeg — the app shows per-platform
 install instructions on first launch — while the full builds bundle FFmpeg and
 need nothing else. The macOS build is x86_64 (it runs on Apple Silicon through
-Rosetta) and is not code-signed, so right-click → Open it the first time.
+Rosetta) and is not code-signed: if macOS blocks it the first time, allow it under
+System Settings → Privacy & Security → Open Anyway.
 
 ## Requirements
 
