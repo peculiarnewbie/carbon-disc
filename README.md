@@ -15,7 +15,7 @@ behind a small, testable Rust interface.
 
 <p>
   <img width="49.4%" src="docs/screenshots/editing.webp" alt="Trimming a clip on the timeline">
-  <img width="49.4%" src="docs/screenshots/estimate.webp" alt="A measured size estimate in the settings panel">
+  <img width="49.4%" src="docs/screenshots/estimate.webp" alt="A measured size estimate beside the encode button">
   <br>
   <img width="49.4%" src="docs/screenshots/crop.webp" alt="Crop handles over the frame preview">
   <img width="49.4%" src="docs/screenshots/queue.webp" alt="Two encodes waiting in the queue">

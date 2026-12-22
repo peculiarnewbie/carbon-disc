@@ -3,15 +3,15 @@ import { createSignal } from "solid-js";
 const REPO = "https://github.com/peculiarnewbie/carbon-disc";
 
 const shots = [
-  { src: "/editing.webp", alt: "Trimming a clip on the timeline", width: 1551, height: 1128 },
+  { src: "/editing.webp", alt: "Trimming a clip on the timeline", width: 2040, height: 1485 },
   {
     src: "/estimate.webp",
-    alt: "A measured size estimate in the settings panel",
-    width: 1550,
-    height: 1122,
+    alt: "A measured size estimate beside the encode button",
+    width: 2040,
+    height: 1485,
   },
-  { src: "/crop.webp", alt: "Crop handles over the frame preview", width: 1552, height: 1121 },
-  { src: "/queue.webp", alt: "Two encodes waiting in the queue", width: 1548, height: 1120 },
+  { src: "/crop.webp", alt: "Crop handles over the frame preview", width: 2040, height: 1485 },
+  { src: "/queue.webp", alt: "Two encodes waiting in the queue", width: 2040, height: 1485 },
 ];
 
 // Warm the cache for all screenshots so arrow clicks swap instantly.

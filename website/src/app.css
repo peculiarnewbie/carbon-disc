@@ -138,7 +138,7 @@ a {
   /* The height term keeps the frame inside the shot area; multiplying by
      the ratio converts it to the widest the image can be without leaving
      letterbox bars inside the border. */
-  --ar: 1.375;
+  --ar: 1.3737;
   width: min(100%, 860px);
   width: min(100cqw, 860px, calc(100cqh * var(--ar)));
   aspect-ratio: var(--ar);
