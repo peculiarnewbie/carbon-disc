@@ -40,10 +40,9 @@ model <──────────────── shared domain values ─
 - `engine::ffmpeg` is the only module that knows FFmpeg/FFprobe arguments and output.
 - `queue` owns background work and publishes immutable UI snapshots through events.
 - `persistence` owns versioned JSON documents for custom presets and unfinished jobs.
-- `gui` is built on [Rune](https://github.com/anomalyco/rune) and rune-kit (this branch;
-  `main` uses egui). It owns no file I/O on the frame loop: the coordinator and Rune's
-  `Latest` workers answer file questions, and explicit state machines (`preview`,
-  `notice`) drive the timed parts.
+- `gui` is built on [Rune](https://github.com/anomalyco/rune) and rune-kit. It owns no
+  file I/O on the frame loop: the coordinator and Rune's `Latest` workers answer file
+  questions, and explicit state machines (`preview`, `notice`) drive the timed parts.
 
 This process boundary is intentional. It avoids unsafe libav FFI, isolates GPL tooling,
 makes cancellation reliable, and allows a future libav or remote worker adapter without

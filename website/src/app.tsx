@@ -76,7 +76,7 @@ export default function App() {
 
       <main class="hero">
         <h1>Yet another FFmpeg wrapper</h1>
-        <p>Open source, built with Rust and egui</p>
+        <p>Open source, built with Rust and Rune</p>
         <div class="cta">
           <a class="primary" href={`${REPO}/releases/latest`}>
             Download
