@@ -19,6 +19,102 @@ pub struct PreviewFrame {
     pub rgba: Vec<u8>,
 }
 
+/// A pre-encode estimate of the output size at one set of settings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SizeEstimate {
+    /// Video bytes at the requested quality.
+    pub video_bytes: u64,
+    /// Audio bytes: measured passthrough plus exactly computed re-encoded tracks.
+    pub audio_bytes: u64,
+}
+
+impl SizeEstimate {
+    #[must_use]
+    pub const fn total_bytes(self) -> u64 {
+        self.video_bytes + self.audio_bytes
+    }
+}
+
+/// Size rates measured by sample encodes. Estimates at other quality, range, or
+/// audio settings are derived from these without encoding again.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SizeMeasurement {
+    /// Video bytes per output second at `quality`.
+    pub video_bytes_per_second: f64,
+    /// Passthrough-audio bytes per output second (zero when audio is re-encoded).
+    pub copy_audio_bytes_per_second: f64,
+    /// The video quality `video_bytes_per_second` was measured at.
+    pub quality: u8,
+    /// Quality steps that halve video size on this content and encoder. The QP
+    /// scales halve per six steps in theory; this is measured on the actual video.
+    pub quality_halving_steps: f64,
+}
+
+impl SizeMeasurement {
+    /// The estimate for a request whose encoder, speed, and picture settings match
+    /// the measurement; only quality, range, and audio settings may differ.
+    #[must_use]
+    pub fn estimate_for(&self, request: &EncodeRequest) -> SizeEstimate {
+        let duration = request.output_duration_secs();
+        let shift = f64::from(self.quality) - f64::from(request.settings.quality);
+        let scale = 2f64.powf(shift / self.quality_halving_steps.max(1.0));
+        SizeEstimate {
+            video_bytes: (self.video_bytes_per_second * scale * duration).round() as u64,
+            audio_bytes: (self.copy_audio_bytes_per_second * duration).round() as u64
+                + request.reencoded_audio_bytes(),
+        }
+    }
+}
+
+/// Whether a measurement taken for one request still applies to another.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SizeDerivation {
+    /// The request matches the measurement exactly.
+    Same,
+    /// Only quality, range, or audio settings changed, so the estimate is derived
+    /// from the measurement without new sample encodes.
+    Derived,
+    /// A different encode entirely; the measurement no longer applies.
+    Invalid,
+}
+
+#[must_use]
+pub fn size_derivation(measured: &EncodeRequest, next: &EncodeRequest) -> SizeDerivation {
+    let (was, now) = (&measured.settings, &next.settings);
+    let different_encode = measured.input != next.input
+        || measured.source_duration_secs != next.source_duration_secs
+        || was.video_encoder != now.video_encoder
+        || was.speed != now.speed
+        || was.frame_rate != now.frame_rate
+        || was.container != now.container
+        || was.max_width != now.max_width
+        || was.max_height != now.max_height
+        || was.crop != now.crop
+        // Muxed subtitles do not touch the video, but burned-in ones do.
+        || was.burn_subtitle != now.burn_subtitle;
+    if different_encode {
+        return SizeDerivation::Invalid;
+    }
+    // Passthrough audio is measured, so a different track selection or codec
+    // cannot be derived; re-encoded audio is exact math and always can.
+    let passthrough_changed = (was.audio_encoder == AudioEncoder::Copy
+        || now.audio_encoder == AudioEncoder::Copy)
+        && (measured.audio_tracks != next.audio_tracks || was.audio_encoder != now.audio_encoder);
+    if passthrough_changed {
+        return SizeDerivation::Invalid;
+    }
+    if was.quality != now.quality
+        || measured.range != next.range
+        || measured.audio_tracks != next.audio_tracks
+        || was.audio_encoder != now.audio_encoder
+        || was.audio_bitrate_kbps != now.audio_bitrate_kbps
+    {
+        SizeDerivation::Derived
+    } else {
+        SizeDerivation::Same
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct CustomPreset {
     pub name: String,
@@ -44,6 +140,12 @@ impl MediaInfo {
             .iter()
             .filter(|stream| stream.kind == StreamKind::Audio)
     }
+
+    pub fn subtitle_streams(&self) -> impl Iterator<Item = &MediaStream> {
+        self.streams
+            .iter()
+            .filter(|stream| stream.kind == StreamKind::Subtitle)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -53,9 +155,30 @@ pub struct MediaStream {
     pub codec: String,
     pub width: Option<u32>,
     pub height: Option<u32>,
+    /// The stream's frame rate as a `numerator/denominator` pair, e.g. `(30_000, 1_001)`.
+    pub frame_rate: Option<(u32, u32)>,
     pub channels: Option<u32>,
     pub language: Option<String>,
     pub title: Option<String>,
+}
+
+impl MediaStream {
+    /// The frame rate as a decimal string with trailing zeros trimmed, e.g.
+    /// `29.97` for 30000/1001 and `25` for 25/1.
+    #[must_use]
+    pub fn frame_rate_display(&self) -> Option<String> {
+        let (num, den) = self.frame_rate?;
+        let fps = f64::from(num) / f64::from(den);
+        let mut text = format!("{fps:.3}");
+        if text.ends_with("000") {
+            text.truncate(text.len() - 4);
+        } else if text.ends_with("00") {
+            text.truncate(text.len() - 3);
+        } else if text.ends_with('0') {
+            text.truncate(text.len() - 1);
+        }
+        Some(text)
+    }
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -77,6 +200,8 @@ pub struct EncodeRequest {
     pub source_height: Option<u32>,
     pub range: EncodeRange,
     pub audio_tracks: Vec<AudioTrackSettings>,
+    #[serde(default)]
+    pub subtitle_tracks: Vec<SubtitleTrackSettings>,
     pub overwrite: bool,
     pub settings: EncodeSettings,
 }
@@ -126,6 +251,20 @@ impl EncodeRequest {
                 "output dimensions must be greater than zero".into(),
             ));
         }
+        if self.settings.frame_rate == Some(0) {
+            return Err(crate::Error::InvalidRequest(
+                "frame rate must be greater than zero".into(),
+            ));
+        }
+        let mut subtitle_indices = std::collections::HashSet::new();
+        for track in &self.subtitle_tracks {
+            if !subtitle_indices.insert(track.source_index) {
+                return Err(crate::Error::InvalidRequest(format!(
+                    "subtitle stream {} was selected more than once",
+                    track.source_index
+                )));
+            }
+        }
         let mut indices = std::collections::HashSet::new();
         for track in &self.audio_tracks {
             if !indices.insert(track.source_index) {
@@ -154,6 +293,19 @@ impl EncodeRequest {
     pub fn output_duration_secs(&self) -> f64 {
         self.range.duration_secs(self.source_duration_secs)
     }
+
+    /// Exact size of the re-encoded AAC/Opus tracks at their bitrates. Passthrough
+    /// audio is excluded: its size is whatever the source holds, so the engine
+    /// measures it with the sample encodes instead.
+    #[must_use]
+    pub fn reencoded_audio_bytes(&self) -> u64 {
+        let seconds = self.output_duration_secs();
+        self.audio_tracks
+            .iter()
+            .filter(|track| track.encoder != AudioEncoder::Copy)
+            .map(|track| f64::from(track.bitrate_kbps) * 125.0 * seconds)
+            .sum::<f64>() as u64
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -161,6 +313,108 @@ pub struct AudioTrackSettings {
     pub source_index: u32,
     pub encoder: AudioEncoder,
     pub bitrate_kbps: u16,
+}
+
+/// A subtitle stream resolved for the output. The source's codec name decides
+/// how the track is stored: copied into Matroska as-is, converted to text for
+/// MP4/WebM, dropped for picture codecs they cannot hold, or burned in.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SubtitleTrackSettings {
+    pub source_index: u32,
+    pub codec: String,
+}
+
+/// How subtitle tracks are picked when a request is built. Resolution happens
+/// against the probed stream list, so queued files resolve their own tracks.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub enum SubtitleSelection {
+    /// The output carries no subtitle tracks.
+    #[default]
+    None,
+    /// The user picked specific streams.
+    Manual,
+    /// The first track in any of the selected languages, in source order.
+    FirstMatching,
+    /// Every track in any of the selected languages, in source order.
+    AllMatching,
+}
+
+impl SubtitleSelection {
+    pub const ALL: [Self; 4] = [
+        Self::None,
+        Self::Manual,
+        Self::FirstMatching,
+        Self::AllMatching,
+    ];
+
+    #[must_use]
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            Self::None => "No subtitles",
+            Self::Manual => "Manually selected tracks",
+            Self::FirstMatching => "First matching selected languages",
+            Self::AllMatching => "All matching selected languages",
+        }
+    }
+}
+
+/// Picks the subtitle streams for an encode. Language matching is
+/// case-insensitive over ISO 639-2 codes and treats the common B/T aliases
+/// (`fre`/`fra`, `ger`/`deu`, `chi`/`zho`) as the same language. Streams with
+/// no language tag never match a language selection.
+#[must_use]
+pub fn resolve_subtitles(
+    streams: &[MediaStream],
+    selection: SubtitleSelection,
+    languages: &[String],
+    manual: &[u32],
+) -> Vec<SubtitleTrackSettings> {
+    let track = |stream: &MediaStream| SubtitleTrackSettings {
+        source_index: stream.index,
+        codec: stream.codec.clone(),
+    };
+    let mut candidates = streams
+        .iter()
+        .filter(|stream| stream.kind == StreamKind::Subtitle);
+    match selection {
+        SubtitleSelection::None => Vec::new(),
+        SubtitleSelection::Manual => candidates
+            .filter(|stream| manual.contains(&stream.index))
+            .map(track)
+            .collect(),
+        SubtitleSelection::FirstMatching => candidates
+            .find(|stream| language_matches(stream, languages))
+            .map(track)
+            .into_iter()
+            .collect(),
+        SubtitleSelection::AllMatching => candidates
+            .filter(|stream| language_matches(stream, languages))
+            .map(track)
+            .collect(),
+    }
+}
+
+fn language_matches(stream: &MediaStream, languages: &[String]) -> bool {
+    stream
+        .language
+        .as_deref()
+        .map(|code| {
+            languages
+                .iter()
+                .any(|picked| normalize_language(code) == normalize_language(picked))
+        })
+        .unwrap_or(false)
+}
+
+/// Maps ISO 639-2/B and -/T codes onto the same key so `fre` matches `fra`.
+fn normalize_language(code: &str) -> String {
+    let lower = code.to_ascii_lowercase();
+    match lower.as_str() {
+        "fre" => "fra".into(),
+        "ger" => "deu".into(),
+        "chi" => "zho".into(),
+        other => other.to_owned(),
+    }
 }
 
 /// A half-open time range in the source. `end_secs: None` means the end of the source.
@@ -227,8 +481,21 @@ pub struct EncodeSettings {
     pub video_encoder: VideoEncoder,
     pub quality: u8,
     pub speed: EncoderSpeed,
+    /// Output frame rate in frames per second. `None` keeps the source's rate
+    /// and timestamps; a target makes FFmpeg duplicate or drop frames (CFR).
+    pub frame_rate: Option<u32>,
     pub audio_encoder: AudioEncoder,
     pub audio_bitrate_kbps: u16,
+    #[serde(default)]
+    pub subtitle_selection: SubtitleSelection,
+    /// ISO 639-2 language codes for the language-based selections, in the
+    /// order the user arranged them.
+    #[serde(default)]
+    pub subtitle_languages: Vec<String>,
+    /// Burns the first selected subtitle track into the picture instead of
+    /// muxing it. Only one track can burn in.
+    #[serde(default)]
+    pub burn_subtitle: bool,
     pub max_width: Option<u32>,
     pub max_height: Option<u32>,
     pub crop: CropMargins,
@@ -517,6 +784,10 @@ impl Preset {
                 video_encoder: VideoEncoder::H264,
                 quality: 24,
                 speed: EncoderSpeed::Fast,
+                frame_rate: None,
+                subtitle_selection: SubtitleSelection::None,
+                subtitle_languages: Vec::new(),
+                burn_subtitle: false,
                 audio_encoder: AudioEncoder::Aac,
                 audio_bitrate_kbps: 160,
                 max_width: Some(1920),
@@ -528,6 +799,10 @@ impl Preset {
                 video_encoder: VideoEncoder::H264,
                 quality: 21,
                 speed: EncoderSpeed::Balanced,
+                frame_rate: None,
+                subtitle_selection: SubtitleSelection::None,
+                subtitle_languages: Vec::new(),
+                burn_subtitle: false,
                 audio_encoder: AudioEncoder::Aac,
                 audio_bitrate_kbps: 192,
                 max_width: None,
@@ -539,6 +814,10 @@ impl Preset {
                 video_encoder: VideoEncoder::H265,
                 quality: 18,
                 speed: EncoderSpeed::Quality,
+                frame_rate: None,
+                subtitle_selection: SubtitleSelection::None,
+                subtitle_languages: Vec::new(),
+                burn_subtitle: false,
                 audio_encoder: AudioEncoder::Opus,
                 audio_bitrate_kbps: 192,
                 max_width: None,
@@ -550,6 +829,10 @@ impl Preset {
                 video_encoder: VideoEncoder::Av1,
                 quality: 30,
                 speed: EncoderSpeed::Quality,
+                frame_rate: None,
+                subtitle_selection: SubtitleSelection::None,
+                subtitle_languages: Vec::new(),
+                burn_subtitle: false,
                 audio_encoder: AudioEncoder::Opus,
                 audio_bitrate_kbps: 128,
                 max_width: None,
@@ -564,6 +847,247 @@ impl Preset {
 mod tests {
     use super::*;
 
+    fn estimate_fixture(input: &str, quality: u8) -> EncodeRequest {
+        EncodeRequest {
+            input: input.into(),
+            output: "clip.mp4".into(),
+            source_duration_secs: 60.0,
+            source_width: Some(1920),
+            source_height: Some(1080),
+            range: EncodeRange::ALL,
+            audio_tracks: vec![AudioTrackSettings {
+                source_index: 1,
+                encoder: AudioEncoder::Aac,
+                bitrate_kbps: 128,
+            }],
+            subtitle_tracks: Vec::new(),
+            overwrite: false,
+            settings: EncodeSettings {
+                quality,
+                ..EncodeSettings::default()
+            },
+        }
+    }
+
+    #[test]
+    fn estimates_derive_across_quality_and_range() {
+        let measurement = SizeMeasurement {
+            video_bytes_per_second: 1_000_000.0,
+            copy_audio_bytes_per_second: 0.0,
+            quality: 21,
+            quality_halving_steps: 6.0,
+        };
+        // +6 quality steps halve the video; audio stays exact.
+        let mut higher = estimate_fixture("source.mkv", 27);
+        higher.range = EncodeRange::new(0.0, 30.0);
+        let estimate = measurement.estimate_for(&higher);
+        let audio = 128 * 125 * 30;
+        assert!((estimate.video_bytes as f64 - 15_000_000.0).abs() < 1_000.0);
+        assert_eq!(estimate.audio_bytes, audio);
+        assert_eq!(estimate.total_bytes(), estimate.video_bytes + audio);
+    }
+
+    #[test]
+    fn measured_passthrough_audio_scales_with_duration() {
+        let measurement = SizeMeasurement {
+            video_bytes_per_second: 500_000.0,
+            copy_audio_bytes_per_second: 16_000.0,
+            quality: 21,
+            quality_halving_steps: 6.0,
+        };
+        let mut clipped = estimate_fixture("source.mkv", 21);
+        clipped.range = EncodeRange::new(10.0, 40.0);
+        let estimate = measurement.estimate_for(&clipped);
+        // Measured passthrough (16,000 B/s) plus the fixture's exact 128 kb/s track.
+        assert_eq!(estimate.audio_bytes, 16_000 * 30 + 128 * 125 * 30);
+    }
+
+    #[test]
+    fn derivation_classifies_request_changes() {
+        let measured = estimate_fixture("source.mkv", 21);
+        assert_eq!(
+            size_derivation(&measured, &estimate_fixture("source.mkv", 21)),
+            SizeDerivation::Same
+        );
+        assert_eq!(
+            size_derivation(&measured, &estimate_fixture("source.mkv", 28)),
+            SizeDerivation::Derived
+        );
+        let mut other_file = estimate_fixture("movie.mkv", 21);
+        other_file.source_duration_secs = 120.0;
+        assert_eq!(
+            size_derivation(&measured, &other_file),
+            SizeDerivation::Invalid
+        );
+        let mut other_encoder = estimate_fixture("source.mkv", 21);
+        other_encoder.settings.video_encoder = VideoEncoder::H265;
+        assert_eq!(
+            size_derivation(&measured, &other_encoder),
+            SizeDerivation::Invalid
+        );
+        // Re-encoded audio changes derive; passthrough changes do not.
+        let mut louder = estimate_fixture("source.mkv", 21);
+        louder.settings.audio_bitrate_kbps = 256;
+        assert_eq!(size_derivation(&measured, &louder), SizeDerivation::Derived);
+        let mut passthrough = estimate_fixture("source.mkv", 21);
+        passthrough.settings.audio_encoder = AudioEncoder::Copy;
+        assert_eq!(
+            size_derivation(&measured, &passthrough),
+            SizeDerivation::Invalid
+        );
+    }
+
+    #[test]
+    fn changing_the_frame_rate_needs_a_new_measurement() {
+        let measured = estimate_fixture("source.mkv", 21);
+        let mut retimed = estimate_fixture("source.mkv", 21);
+        retimed.settings.frame_rate = Some(30);
+        assert_eq!(
+            size_derivation(&measured, &retimed),
+            SizeDerivation::Invalid
+        );
+    }
+
+    #[test]
+    fn rejects_a_zero_frame_rate() {
+        let mut request = estimate_fixture("source.mkv", 21);
+        request.settings.frame_rate = Some(0);
+        assert!(request.validate().is_err());
+        request.settings.frame_rate = Some(24);
+        assert!(request.validate().is_ok());
+    }
+
+    #[test]
+    fn frame_rate_display_trims_to_conventional_precision() {
+        let mut stream = MediaStream {
+            index: 0,
+            kind: StreamKind::Video,
+            codec: "h264".into(),
+            width: None,
+            height: None,
+            frame_rate: Some((30_000, 1_001)),
+            channels: None,
+            language: None,
+            title: None,
+        };
+        assert_eq!(stream.frame_rate_display().as_deref(), Some("29.97"));
+        stream.frame_rate = Some((24_000, 1_001));
+        assert_eq!(stream.frame_rate_display().as_deref(), Some("23.976"));
+        stream.frame_rate = Some((25, 1));
+        assert_eq!(stream.frame_rate_display().as_deref(), Some("25"));
+        stream.frame_rate = None;
+        assert_eq!(stream.frame_rate_display(), None);
+    }
+
+    fn subtitle_stream(index: u32, codec: &str, language: Option<&str>) -> MediaStream {
+        MediaStream {
+            index,
+            kind: StreamKind::Subtitle,
+            codec: codec.into(),
+            width: None,
+            height: None,
+            frame_rate: None,
+            channels: None,
+            language: language.map(str::to_owned),
+            title: None,
+        }
+    }
+
+    #[test]
+    fn subtitle_resolution_picks_streams_per_behavior() {
+        let streams = vec![
+            subtitle_stream(3, "subrip", Some("eng")),
+            subtitle_stream(4, "hdmv_pgs_subtitle", Some("fre")),
+            subtitle_stream(5, "ass", Some("ger")),
+            subtitle_stream(6, "subrip", None),
+        ];
+        let manual = [4];
+        let languages = vec!["fre".to_owned(), "DEU".to_owned()];
+
+        assert!(
+            resolve_subtitles(&streams, SubtitleSelection::None, &languages, &manual).is_empty()
+        );
+        // Manual picks by stream index regardless of language.
+        assert_eq!(
+            resolve_subtitles(&streams, SubtitleSelection::Manual, &languages, &manual)[0]
+                .source_index,
+            4
+        );
+        // First match wins in source order; B/T aliases count as one language.
+        assert_eq!(
+            resolve_subtitles(
+                &streams,
+                SubtitleSelection::FirstMatching,
+                &languages,
+                &manual
+            )[0]
+            .source_index,
+            4
+        );
+        // All matches come back in source order; untagged streams never match.
+        let all = resolve_subtitles(
+            &streams,
+            SubtitleSelection::AllMatching,
+            &languages,
+            &manual,
+        );
+        assert_eq!(
+            all.iter().map(|t| t.source_index).collect::<Vec<_>>(),
+            vec![4, 5]
+        );
+        // An empty language selection matches nothing.
+        assert!(
+            resolve_subtitles(&streams, SubtitleSelection::AllMatching, &[], &manual).is_empty()
+        );
+    }
+
+    #[test]
+    fn rejects_duplicate_subtitle_tracks() {
+        let mut request = estimate_fixture("source.mkv", 21);
+        request.subtitle_tracks = vec![
+            SubtitleTrackSettings {
+                source_index: 3,
+                codec: "subrip".into(),
+            },
+            SubtitleTrackSettings {
+                source_index: 3,
+                codec: "subrip".into(),
+            },
+        ];
+        assert!(request.validate().is_err());
+        request.subtitle_tracks.truncate(1);
+        assert!(request.validate().is_ok());
+    }
+
+    #[test]
+    fn reencoded_audio_size_is_exact_and_skips_passthrough() {
+        let request = EncodeRequest {
+            input: "source.mkv".into(),
+            output: "clip.mp4".into(),
+            source_duration_secs: 60.0,
+            source_width: Some(1920),
+            source_height: Some(1080),
+            range: EncodeRange::ALL,
+            audio_tracks: vec![
+                AudioTrackSettings {
+                    source_index: 1,
+                    encoder: AudioEncoder::Aac,
+                    bitrate_kbps: 192,
+                },
+                AudioTrackSettings {
+                    source_index: 2,
+                    encoder: AudioEncoder::Copy,
+                    bitrate_kbps: 0,
+                },
+            ],
+            subtitle_tracks: Vec::new(),
+            overwrite: false,
+            settings: EncodeSettings::default(),
+        };
+        // 192 kb/s for one minute, plus nothing for the passthrough track.
+        assert_eq!(request.reencoded_audio_bytes(), 1_440_000);
+    }
+
     #[test]
     fn rejects_an_inverted_encode_range() {
         let request = EncodeRequest {
@@ -574,6 +1098,7 @@ mod tests {
             source_height: Some(1080),
             range: EncodeRange::new(30.0, 20.0),
             audio_tracks: Vec::new(),
+            subtitle_tracks: Vec::new(),
             overwrite: false,
             settings: EncodeSettings::default(),
         };
@@ -590,6 +1115,7 @@ mod tests {
             source_height: Some(1080),
             range: EncodeRange::ALL,
             audio_tracks: Vec::new(),
+            subtitle_tracks: Vec::new(),
             overwrite: false,
             settings: EncodeSettings::default(),
         };
@@ -607,6 +1133,7 @@ mod tests {
             source_height: Some(1080),
             range: EncodeRange::ALL,
             audio_tracks: Vec::new(),
+            subtitle_tracks: Vec::new(),
             overwrite: false,
             settings: EncodeSettings::default(),
         };

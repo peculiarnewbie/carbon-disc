@@ -1,101 +1,18 @@
-//! The two direct-manipulation editors: the trim timeline under the preview and the crop box
-//! over it. Both lay out by proportion (`grow` by seconds or pixels), so nothing is measured
-//! except to turn pointer travel back into seconds or pixels.
+//! The crop box over the preview. It shades what the crop removes; while editing, the box
+//! moves by dragging inside it and resizes from its edges and corners. Like the timeline it
+//! lays out by proportion (`grow` by source pixels).
 
-use rune::{Color, Cursor, Cx, Drag, El, Phase, Tx, col, el, row, text};
-use rune_kit::Kit;
+use rune::{Color, Cursor, Cx, Drag as Pointer, El, Phase, Tx, col, el, row, text};
 
-use super::{App, MIN_RANGE_SECS};
-use crate::CropMargins;
+use crate::{
+    CropMargins,
+    gui::state::{App, Drag},
+};
 
 /// The smallest picture, in source pixels, that the crop may leave.
 const MIN_SIZE: u32 = 16;
 
-/// A two-handled range over the whole video. Drag either handle to trim; press or drag
-/// anywhere else to move the white preview marker.
-pub fn timeline(s: &App, k: &Kit, cx: &mut Cx<App>) -> El {
-    let duration = s.duration();
-    let track_width = cx
-        .layout_size("trim-track")
-        .map_or(1.0, |[w, _]| w.max(1.0));
-    let to_secs = move |points: f32| f64::from(points / track_width) * duration;
-    let handle = |key: &'static str, start: bool| {
-        let pin = if start {
-            (Some(-6.0), None)
-        } else {
-            (None, Some(-6.0))
-        };
-        el().key(key)
-            .pin(pin.0, Some(-14.0), pin.1, None)
-            .size(12.0, 36.0)
-            .radius(4.0)
-            .fill(if s.trim_drag.is_some() {
-                k.c.bg_accent
-            } else {
-                k.c.text_accent
-            })
-            .cursor(Cursor::ResizeColumn)
-            .on_drag(move |s: &mut App, drag: &mut Drag, _: &mut Tx| {
-                let mut range = (s.trim_start, s.trim_end);
-                let started = drag_phase(&mut s.trim_drag, &mut range, drag);
-                (s.trim_start, s.trim_end) = range;
-                let Some((from, to)) = started else {
-                    return s.schedule_preview(false);
-                };
-                let delta = to_secs(drag.dx);
-                if start {
-                    s.set_trim(from + delta, to);
-                    s.playhead = s.trim_start;
-                } else {
-                    s.set_trim(from, to + delta);
-                    s.playhead = (s.trim_end - MIN_RANGE_SECS).max(0.0);
-                }
-                s.schedule_preview(true);
-            })
-    };
-    let selected = el()
-        .grow((s.trim_end - s.trim_start) as f32)
-        .h(14.0)
-        .mt(-3.0)
-        .radius(5.0)
-        .fill(k.c.bg_accent.alpha(0.65))
-        .child(handle("trim-start", true))
-        .child(handle("trim-end", false));
-    let spans = |before: f64, mid: El, after: f64| {
-        row()
-            .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-            .child(el().grow(before as f32))
-            .child(mid)
-            .child(el().grow(after as f32))
-    };
-    let marker = el().w(0.0).h_full().child(
-        col()
-            .pin(Some(-5.0), Some(-26.0), None, None)
-            .w(10.0)
-            .items_center()
-            .child(el().size(10.0, 10.0).radius(5.0).fill(Color::WHITE))
-            .child(el().size(2.0, 36.0).fill(Color::WHITE)),
-    );
-    let track = el()
-        .key("trim-track")
-        .w_full()
-        .h(8.0)
-        .radius(4.0)
-        .fill(k.c.layer_03)
-        .child(spans(s.trim_start, selected, duration - s.trim_end))
-        .child(spans(s.playhead, marker, duration - s.playhead));
-    col().key("timeline").w_full().h(54.0).px(10.0).pt(33.0).cursor(Cursor::Pointer)
-        .help("Drag the handles to trim. Click or drag elsewhere to preview. ←/→ step 1 s (Shift: 10 s) · I/O set start/end")
-        .on_drag(move |s: &mut App, drag: &mut Drag, _: &mut Tx| {
-            s.playhead = to_secs(drag.x - 10.0).clamp(0.0, (s.duration() - MIN_RANGE_SECS).max(0.0));
-            s.schedule_preview(drag.phase != Phase::Up);
-        })
-        .child(track)
-}
-
-/// Shades what the crop removes. While `editing`, the box moves by dragging inside it and
-/// resizes from its edges and corners.
-pub fn crop_overlay(s: &App, source: (u32, u32), editing: bool, cx: &mut Cx<App>) -> El {
+pub fn overlay(s: &App, source: (u32, u32), editing: bool, cx: &mut Cx<App>) -> El {
     let (width, height) = source;
     let crop = s.settings.crop;
     let [shown_w, shown_h] = cx.layout_size("preview").unwrap_or([1.0, 1.0]);
@@ -105,24 +22,24 @@ pub fn crop_overlay(s: &App, source: (u32, u32), editing: bool, cx: &mut Cx<App>
     );
     let shade = || el().fill(Color::BLACK.alpha(if editing { 0.6 } else { 0.75 }));
     let grab = |grab: Grab| {
-        move |s: &mut App, drag: &mut Drag, _: &mut Tx| {
-            if let Some(start) = drag_phase(&mut s.crop_drag, &mut s.settings.crop, drag) {
+        move |s: &mut App, drag: &mut Pointer, tx: &mut Tx| {
+            if let Some(start) = drag_crop_phase(s, drag) {
                 let dx = (drag.dx * scale.0).round() as i64;
                 let dy = (drag.dy * scale.1).round() as i64;
                 s.settings.crop = drag_crop(start, grab, dx, dy, width, height);
+                tx.instant();
             }
         }
     };
-    let mut frame = col().grow((width - crop.left - crop.right) as f32).border(
-        1.0,
-        if editing {
-            Color::WHITE.alpha(0.85)
-        } else {
-            Color::WHITE.alpha(0.5)
-        },
-    );
+    let mut frame = col()
+        .key("crop-box")
+        .grow((width - crop.left - crop.right) as f32)
+        .border(1.0, Color::WHITE.alpha(if editing { 0.85 } else { 0.5 }));
     if editing {
-        frame = frame.cursor(Cursor::Move).on_drag(grab(Grab::MOVE));
+        frame = frame
+            .label("Crop area")
+            .cursor(Cursor::Move)
+            .on_drag(grab(Grab::MOVE));
         for (left, top, right, bottom) in Grab::HANDLES {
             let edge = Grab {
                 left,
@@ -140,10 +57,11 @@ pub fn crop_overlay(s: &App, source: (u32, u32), editing: bool, cx: &mut Cx<App>
                 )
                 .w(if x { 12.0 } else { 0.0 })
                 .h(if y { 12.0 } else { 0.0 })
-                .cursor(match (x, y) {
-                    (true, true) => Cursor::Crosshair,
-                    (true, false) => Cursor::ResizeColumn,
-                    _ => Cursor::ResizeRow,
+                .cursor(match (left, top, right, bottom) {
+                    (true, true, _, _) | (_, _, true, true) => Cursor::ResizeNwse,
+                    (true, _, _, true) | (_, true, true, _) => Cursor::ResizeNesw,
+                    _ if x => Cursor::ResizeEw,
+                    _ => Cursor::ResizeNs,
                 })
                 .on_drag(grab(edge));
             // Edges stretch along their side; corners carry a visible knob.
@@ -166,7 +84,7 @@ pub fn crop_overlay(s: &App, source: (u32, u32), editing: bool, cx: &mut Cx<App>
             };
             frame = frame.child(knob);
         }
-        if s.crop_drag.is_some() {
+        if matches!(s.drag, Drag::Crop(_)) {
             let size = format!(
                 "{} × {}",
                 width - crop.left - crop.right,
@@ -184,7 +102,6 @@ pub fn crop_overlay(s: &App, source: (u32, u32), editing: bool, cx: &mut Cx<App>
     }
     col()
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-        .radius(6.0)
         .child(shade().grow(crop.top as f32))
         .child(
             row()
@@ -196,21 +113,24 @@ pub fn crop_overlay(s: &App, source: (u32, u32), editing: bool, cx: &mut Cx<App>
         .child(shade().grow(crop.bottom as f32))
 }
 
-/// Keeps a drag's starting value in `slot`: taken on press, dropped on release, and put back
-/// into `value` when the drag was cancelled. Returns the starting value while the pointer moves.
-fn drag_phase<T: Copy>(slot: &mut Option<T>, value: &mut T, drag: &Drag) -> Option<T> {
-    match drag.phase {
-        Phase::Down => *slot = Some(*value),
-        Phase::Move => return *slot,
-        Phase::Up => {
-            if let Some(start) = slot.take()
-                && drag.cancelled()
-            {
-                *value = start;
-            }
+/// Tracks a crop drag in [`App::drag`]: remembers the crop on press, forgets it on release
+/// (restoring it when the drag was cancelled), and returns it while the pointer moves.
+fn drag_crop_phase(s: &mut App, drag: &Pointer) -> Option<CropMargins> {
+    match (drag.phase, s.drag) {
+        (Phase::Down, _) => {
+            s.drag = Drag::Crop(s.settings.crop);
+            None
         }
+        (Phase::Move, Drag::Crop(from)) => Some(from),
+        (Phase::Up, Drag::Crop(from)) => {
+            s.drag = Drag::Idle;
+            if drag.cancelled() {
+                s.settings.crop = from;
+            }
+            None
+        }
+        _ => None,
     }
-    None
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -282,6 +202,19 @@ fn drag_crop(
     }
 }
 
+/// Sets one crop margin from a typed or scrubbed value, leaving at least [`MIN_SIZE`]
+/// pixels and keeping it even.
+pub fn set_margin(crop: &mut CropMargins, side: usize, pixels: u32, size: (u32, u32)) {
+    let (width, height) = size;
+    let (margin, room) = match side {
+        0 => (&mut crop.top, height.saturating_sub(crop.bottom + MIN_SIZE)),
+        1 => (&mut crop.bottom, height.saturating_sub(crop.top + MIN_SIZE)),
+        2 => (&mut crop.left, width.saturating_sub(crop.right + MIN_SIZE)),
+        _ => (&mut crop.right, width.saturating_sub(crop.left + MIN_SIZE)),
+    };
+    *margin = pixels.min(room) & !1;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -334,5 +267,12 @@ mod tests {
             1080,
         );
         assert_eq!(moved, margins(140, 60, 0, 400));
+    }
+
+    #[test]
+    fn typed_margins_leave_room_and_stay_even() {
+        let mut crop = margins(0, 1000, 0, 0);
+        set_margin(&mut crop, 0, 999, (1920, 1080));
+        assert_eq!(crop.top, 64);
     }
 }

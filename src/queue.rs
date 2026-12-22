@@ -11,7 +11,8 @@ use std::{
 
 use crate::{
     AudioTrackSettings, EncodeRange, EncodeRequest, EncodeSettings, EngineCapabilities,
-    MediaEngine, MediaInfo, PreviewFrame, engine::EngineEvent,
+    MediaEngine, MediaInfo, PreviewFrame, SizeMeasurement, engine::EngineEvent,
+    model::resolve_subtitles, persistence::Store,
 };
 
 pub type JobId = u64;
@@ -25,6 +26,9 @@ pub struct JobSnapshot {
     pub progress: f32,
     pub speed: Option<f32>,
     pub error: Option<String>,
+    /// Estimated output size carried over from the sidebar at add time, when a
+    /// size measurement applied to the request.
+    pub estimated_size: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -39,10 +43,17 @@ pub enum JobState {
 #[derive(Debug)]
 pub enum Command {
     Probe(std::path::PathBuf),
+    /// Paths dropped on the window or picked together: one file opens for editing, anything
+    /// else is queued with `batch`'s settings, or refused with its message.
+    Open {
+        paths: Vec<PathBuf>,
+        batch: Result<EncodeSettings, String>,
+    },
     Preview {
         id: u64,
         path: std::path::PathBuf,
         at_secs: f64,
+        display_aspect: f64,
         fast_seek: bool,
     },
     DetectCrop {
@@ -51,6 +62,11 @@ pub enum Command {
         width: u32,
         height: u32,
     },
+    EstimateSize {
+        id: u64,
+        request: EncodeRequest,
+    },
+    RecheckTools,
     BatchFiles {
         paths: Vec<PathBuf>,
         settings: EncodeSettings,
@@ -59,7 +75,10 @@ pub enum Command {
         path: PathBuf,
         settings: EncodeSettings,
     },
-    Add(EncodeRequest),
+    Add {
+        request: EncodeRequest,
+        estimated_size: Option<u64>,
+    },
     Remove(JobId),
     Start,
     Cancel,
@@ -81,7 +100,18 @@ pub enum Event {
         result: Result<PreviewFrame, String>,
     },
     Capabilities(Result<EngineCapabilities, String>),
+    ToolsMissing {
+        program: String,
+    },
     CropDetected(Result<crate::CropMargins, String>),
+    SizeEstimateProgress {
+        id: u64,
+        fraction: f32,
+    },
+    SizeEstimateFinished {
+        id: u64,
+        result: Result<SizeMeasurement, String>,
+    },
     BatchProgress {
         current: usize,
         total: usize,
@@ -102,8 +132,8 @@ pub struct Coordinator {
 
 impl Coordinator {
     #[must_use]
-    pub fn spawn(engine: Arc<dyn MediaEngine>) -> Self {
-        Self::spawn_with_notify(engine, || {})
+    pub fn spawn(engine: Arc<dyn MediaEngine>, store: Store) -> Self {
+        Self::spawn_with_notify(engine, store, || {})
     }
 
     /// Like [`Coordinator::spawn`], calling `notify` after each event is queued so a UI that
@@ -111,12 +141,13 @@ impl Coordinator {
     #[must_use]
     pub fn spawn_with_notify(
         engine: Arc<dyn MediaEngine>,
+        store: Store,
         notify: impl Fn() + Send + 'static,
     ) -> Self {
         let (command_tx, command_rx) = mpsc::channel();
         let (inner_tx, inner_rx) = mpsc::channel();
         let (event_tx, event_rx) = mpsc::channel();
-        thread::spawn(move || run(engine, command_rx, inner_tx));
+        thread::spawn(move || run(engine, store, command_rx, inner_tx));
         thread::spawn(move || {
             for event in inner_rx {
                 if event_tx.send(event).is_err() {
@@ -145,19 +176,21 @@ impl Drop for Coordinator {
     }
 }
 
-fn run(engine: Arc<dyn MediaEngine>, commands: Receiver<Command>, events: Sender<Event>) {
+fn run(
+    engine: Arc<dyn MediaEngine>,
+    store: Store,
+    commands: Receiver<Command>,
+    events: Sender<Event>,
+) {
     let _ = events.send(Event::Backend(engine.name().into()));
     let capability_engine = engine.clone();
     let capability_events = events.clone();
     thread::spawn(move || {
-        let result = capability_engine
-            .capabilities()
-            .map_err(|error| error.to_string());
-        let _ = capability_events.send(Event::Capabilities(result));
+        report_capabilities(&capability_engine, &capability_events);
     });
     let mut jobs: VecDeque<JobSnapshot> = VecDeque::new();
     let mut next_id = 1;
-    match crate::persistence::load_queue() {
+    match store.load_queue() {
         Ok(requests) => {
             for mut request in requests {
                 request.overwrite = false;
@@ -169,6 +202,7 @@ fn run(engine: Arc<dyn MediaEngine>, commands: Receiver<Command>, events: Sender
                     progress: 0.0,
                     speed: None,
                     error,
+                    estimated_size: None,
                 });
                 next_id += 1;
             }
@@ -183,6 +217,7 @@ fn run(engine: Arc<dyn MediaEngine>, commands: Receiver<Command>, events: Sender
     let mut processing = false;
     let mut active: Option<ActiveJob> = None;
     let mut preview_cancel: Option<Arc<AtomicBool>> = None;
+    let mut estimate_cancel: Option<Arc<AtomicBool>> = None;
     loop {
         if let Some((id, cancelled, result_rx)) = &active {
             if let Ok((finished_id, result)) = result_rx.try_recv() {
@@ -201,7 +236,7 @@ fn run(engine: Arc<dyn MediaEngine>, commands: Receiver<Command>, events: Sender
                 }
                 let _ = events.send(Event::Snapshot(jobs.iter().cloned().collect()));
                 active = None;
-                persist_jobs(&jobs, &events);
+                persist_jobs(&store, &jobs, &events);
                 if !jobs.iter().any(|job| job.state == JobState::Queued) {
                     processing = false;
                 }
@@ -221,14 +256,59 @@ fn run(engine: Arc<dyn MediaEngine>, commands: Receiver<Command>, events: Sender
         };
         match command {
             Command::Probe(path) => {
+                // Opening another file makes any running size estimate pointless.
+                if let Some(cancelled) = estimate_cancel.take() {
+                    cancelled.store(true, Ordering::Relaxed);
+                }
                 let _ = events.send(Event::ProbeStarted);
                 let result = engine.probe(&path).map_err(|error| error.to_string());
                 let _ = events.send(Event::ProbeFinished(result));
+            }
+            Command::Open { paths, batch } => {
+                if let [path] = paths.as_slice()
+                    && path.is_file()
+                {
+                    if let Some(cancelled) = estimate_cancel.take() {
+                        cancelled.store(true, Ordering::Relaxed);
+                    }
+                    let _ = events.send(Event::ProbeStarted);
+                    let result = engine.probe(path).map_err(|error| error.to_string());
+                    let _ = events.send(Event::ProbeFinished(result));
+                } else {
+                    match batch {
+                        Ok(settings) => {
+                            let files = paths
+                                .into_iter()
+                                .flat_map(|path| {
+                                    if path.is_dir() {
+                                        discover_media(&path)
+                                    } else {
+                                        vec![path]
+                                    }
+                                })
+                                .collect();
+                            import_paths(
+                                &engine,
+                                files,
+                                &settings,
+                                &mut jobs,
+                                &mut next_id,
+                                &events,
+                            );
+                            persist_jobs(&store, &jobs, &events);
+                        }
+                        Err(reason) => {
+                            let _ = events
+                                .send(Event::Notice(format!("Cannot queue files yet. {reason}")));
+                        }
+                    }
+                }
             }
             Command::Preview {
                 id,
                 path,
                 at_secs,
+                display_aspect,
                 fast_seek,
             } => {
                 if let Some(cancelled) = preview_cancel.take() {
@@ -241,7 +321,7 @@ fn run(engine: Arc<dyn MediaEngine>, commands: Receiver<Command>, events: Sender
                 let _ = events.send(Event::PreviewStarted { id, at_secs });
                 thread::spawn(move || {
                     let result = preview_engine
-                        .preview(&path, at_secs, 1280, fast_seek, cancelled)
+                        .preview(&path, at_secs, 1280, display_aspect, fast_seek, cancelled)
                         .map_err(|error| error.to_string());
                     let _ = preview_events.send(Event::PreviewFinished {
                         id,
@@ -265,16 +345,47 @@ fn run(engine: Arc<dyn MediaEngine>, commands: Receiver<Command>, events: Sender
                     let _ = crop_events.send(Event::CropDetected(result));
                 });
             }
+            Command::RecheckTools => {
+                let check_engine = engine.clone();
+                let check_events = events.clone();
+                thread::spawn(move || {
+                    report_capabilities(&check_engine, &check_events);
+                });
+            }
+            Command::EstimateSize { id, request } => {
+                if let Some(cancelled) = estimate_cancel.take() {
+                    cancelled.store(true, Ordering::Relaxed);
+                }
+                let cancelled = Arc::new(AtomicBool::new(false));
+                estimate_cancel = Some(cancelled.clone());
+                let estimate_engine = engine.clone();
+                let estimate_events = events.clone();
+                thread::spawn(move || {
+                    let mut emit = |event| {
+                        if let EngineEvent::Progress { fraction, .. } = event {
+                            let _ =
+                                estimate_events.send(Event::SizeEstimateProgress { id, fraction });
+                        }
+                    };
+                    let result = estimate_engine
+                        .estimate_size(&request, cancelled, &mut emit)
+                        .map_err(|error| error.to_string());
+                    let _ = estimate_events.send(Event::SizeEstimateFinished { id, result });
+                });
+            }
             Command::BatchFiles { paths, settings } => {
                 import_paths(&engine, paths, &settings, &mut jobs, &mut next_id, &events);
-                persist_jobs(&jobs, &events);
+                persist_jobs(&store, &jobs, &events);
             }
             Command::BatchFolder { path, settings } => {
                 let paths = discover_media(&path);
                 import_paths(&engine, paths, &settings, &mut jobs, &mut next_id, &events);
-                persist_jobs(&jobs, &events);
+                persist_jobs(&store, &jobs, &events);
             }
-            Command::Add(request) => {
+            Command::Add {
+                request,
+                estimated_size,
+            } => {
                 jobs.push_back(JobSnapshot {
                     id: next_id,
                     request,
@@ -282,15 +393,16 @@ fn run(engine: Arc<dyn MediaEngine>, commands: Receiver<Command>, events: Sender
                     progress: 0.0,
                     speed: None,
                     error: None,
+                    estimated_size,
                 });
                 next_id += 1;
                 let _ = events.send(Event::Snapshot(jobs.iter().cloned().collect()));
-                persist_jobs(&jobs, &events);
+                persist_jobs(&store, &jobs, &events);
             }
             Command::Remove(id) => {
                 jobs.retain(|job| job.id != id || job.state == JobState::Running);
                 let _ = events.send(Event::Snapshot(jobs.iter().cloned().collect()));
-                persist_jobs(&jobs, &events);
+                persist_jobs(&store, &jobs, &events);
             }
             Command::Start => {
                 processing = true;
@@ -305,10 +417,13 @@ fn run(engine: Arc<dyn MediaEngine>, commands: Receiver<Command>, events: Sender
             Command::ClearFinished => {
                 jobs.retain(|job| matches!(job.state, JobState::Queued | JobState::Running));
                 let _ = events.send(Event::Snapshot(jobs.iter().cloned().collect()));
-                persist_jobs(&jobs, &events);
+                persist_jobs(&store, &jobs, &events);
             }
             Command::Shutdown => {
                 if let Some(cancelled) = &preview_cancel {
+                    cancelled.store(true, Ordering::Relaxed);
+                }
+                if let Some(cancelled) = &estimate_cancel {
                     cancelled.store(true, Ordering::Relaxed);
                 }
                 if let Some((_, cancelled, _)) = &active {
@@ -319,6 +434,24 @@ fn run(engine: Arc<dyn MediaEngine>, commands: Receiver<Command>, events: Sender
         }
         if processing {
             maybe_start(&engine, &mut jobs, &mut active, &events);
+        }
+    }
+}
+
+/// Reports the capability result, routing a missing FFmpeg to its own event so
+/// the GUI can show the setup screen instead of a cryptic encoder error.
+fn report_capabilities(engine: &Arc<dyn MediaEngine>, events: &Sender<Event>) {
+    match engine.capabilities() {
+        Ok(capabilities) => {
+            let _ = events.send(Event::Capabilities(Ok(capabilities)));
+        }
+        Err(crate::Error::ToolsMissing(program)) => {
+            let _ = events.send(Event::ToolsMissing {
+                program: program.display().to_string(),
+            });
+        }
+        Err(error) => {
+            let _ = events.send(Event::Capabilities(Err(error.to_string())));
         }
     }
 }
@@ -338,6 +471,7 @@ fn maybe_start(
     job.state = JobState::Running;
     let id = job.id;
     let request = job.request.clone();
+    let estimated_size = job.estimated_size;
     let cancelled = Arc::new(AtomicBool::new(false));
     let cancel_worker = cancelled.clone();
     let engine = engine.clone();
@@ -357,6 +491,7 @@ fn maybe_start(
                     progress: fraction,
                     speed,
                     error: None,
+                    estimated_size,
                 }]));
             }
         };
@@ -404,6 +539,12 @@ fn import_paths(
                     source_height: media.video_stream().and_then(|stream| stream.height),
                     range: EncodeRange::ALL,
                     audio_tracks,
+                    subtitle_tracks: resolve_subtitles(
+                        &media.streams,
+                        settings.subtitle_selection,
+                        &settings.subtitle_languages,
+                        &[],
+                    ),
                     overwrite: false,
                     settings: settings.clone(),
                 };
@@ -415,6 +556,7 @@ fn import_paths(
                     progress: 0.0,
                     speed: None,
                     error,
+                    estimated_size: None,
                 });
                 *next_id += 1;
                 added += 1;
@@ -484,13 +626,13 @@ fn restored_state(request: &EncodeRequest) -> (JobState, Option<String>) {
     }
 }
 
-fn persist_jobs(jobs: &VecDeque<JobSnapshot>, events: &Sender<Event>) {
+fn persist_jobs(store: &Store, jobs: &VecDeque<JobSnapshot>, events: &Sender<Event>) {
     let requests: Vec<_> = jobs
         .iter()
         .filter(|job| matches!(job.state, JobState::Queued | JobState::Running))
         .map(|job| job.request.clone())
         .collect();
-    if let Err(error) = crate::persistence::save_queue(&requests) {
+    if let Err(error) = store.save_queue(&requests) {
         let _ = events.send(Event::Notice(format!("Could not save queue: {error}")));
     }
 }

@@ -25,6 +25,9 @@ pub struct Session {
     pub settings: EncodeSettings,
     pub preset: Preset,
     pub custom_preset: Option<String>,
+    /// The selected HandBrake "more" preset, if any.
+    #[serde(default)]
+    pub more_preset: Option<String>,
     pub output_dir: Option<PathBuf>,
 }
 
@@ -34,44 +37,104 @@ struct SessionDocument {
     session: Session,
 }
 
-pub fn load_session() -> Result<Option<Session>> {
-    let path = data_path("session.json")?;
-    if !path.exists() {
-        return Ok(None);
+/// Where the app keeps its documents: the platform's local data folder, a folder of the
+/// caller's choosing (tests, scratch runs), or nowhere at all (headless renders).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Store {
+    root: Option<PathBuf>,
+}
+
+impl Store {
+    /// `$CARBON_DISC_DATA_DIR` when set, otherwise the platform's local data folder.
+    pub fn default_location() -> Result<Self> {
+        if let Some(dir) = std::env::var_os("CARBON_DISC_DATA_DIR").filter(|dir| !dir.is_empty()) {
+            return Ok(Self::at(PathBuf::from(dir)));
+        }
+        Ok(Self::at(project_dirs()?.data_local_dir().to_path_buf()))
     }
-    let document: SessionDocument = read_json(&path)?;
-    validate_version(document.version)?;
-    Ok(Some(document.session))
-}
 
-pub fn save_session(session: &Session) -> Result<()> {
-    write_json(
-        &data_path("session.json")?,
-        &SessionDocument {
-            version: SCHEMA_VERSION,
-            session: session.clone(),
-        },
-    )
-}
-
-pub fn load_presets() -> Result<Vec<CustomPreset>> {
-    let path = data_path("presets.json")?;
-    if !path.exists() {
-        return Ok(Vec::new());
+    #[must_use]
+    pub fn at(root: PathBuf) -> Self {
+        Self { root: Some(root) }
     }
-    let document: PresetDocument = read_json(&path)?;
-    validate_version(document.version)?;
-    Ok(document.presets)
-}
 
-pub fn save_presets(presets: &[CustomPreset]) -> Result<()> {
-    write_json(
-        &data_path("presets.json")?,
-        &PresetDocument {
-            version: SCHEMA_VERSION,
-            presets: presets.to_vec(),
-        },
-    )
+    /// A store that reads nothing and drops every write.
+    #[must_use]
+    pub const fn ephemeral() -> Self {
+        Self { root: None }
+    }
+
+    pub fn load_session(&self) -> Result<Option<Session>> {
+        let Some(document) = self.read::<SessionDocument>("session.json")? else {
+            return Ok(None);
+        };
+        validate_version(document.version)?;
+        Ok(Some(document.session))
+    }
+
+    pub fn save_session(&self, session: &Session) -> Result<()> {
+        self.write(
+            "session.json",
+            &SessionDocument {
+                version: SCHEMA_VERSION,
+                session: session.clone(),
+            },
+        )
+    }
+
+    pub fn load_presets(&self) -> Result<Vec<CustomPreset>> {
+        let Some(document) = self.read::<PresetDocument>("presets.json")? else {
+            return Ok(Vec::new());
+        };
+        validate_version(document.version)?;
+        Ok(document.presets)
+    }
+
+    pub fn save_presets(&self, presets: &[CustomPreset]) -> Result<()> {
+        self.write(
+            "presets.json",
+            &PresetDocument {
+                version: SCHEMA_VERSION,
+                presets: presets.to_vec(),
+            },
+        )
+    }
+
+    pub fn load_queue(&self) -> Result<Vec<EncodeRequest>> {
+        let Some(document) = self.read::<QueueDocument>("queue.json")? else {
+            return Ok(Vec::new());
+        };
+        validate_version(document.version)?;
+        Ok(document.jobs)
+    }
+
+    pub fn save_queue(&self, jobs: &[EncodeRequest]) -> Result<()> {
+        self.write(
+            "queue.json",
+            &QueueDocument {
+                version: SCHEMA_VERSION,
+                jobs: jobs.to_vec(),
+            },
+        )
+    }
+
+    fn read<T: DeserializeOwned>(&self, file_name: &str) -> Result<Option<T>> {
+        let Some(root) = &self.root else {
+            return Ok(None);
+        };
+        let path = root.join(file_name);
+        if !path.exists() {
+            return Ok(None);
+        }
+        read_json(&path).map(Some)
+    }
+
+    fn write<T: Serialize>(&self, file_name: &str, value: &T) -> Result<()> {
+        match &self.root {
+            Some(root) => write_json(&root.join(file_name), value),
+            None => Ok(()),
+        }
+    }
 }
 
 pub fn import_presets(path: &Path) -> Result<Vec<CustomPreset>> {
@@ -90,31 +153,16 @@ pub fn export_presets(path: &Path, presets: &[CustomPreset]) -> Result<()> {
     )
 }
 
-pub fn load_queue() -> Result<Vec<EncodeRequest>> {
-    let path = data_path("queue.json")?;
-    if !path.exists() {
-        return Ok(Vec::new());
-    }
-    let document: QueueDocument = read_json(&path)?;
-    validate_version(document.version)?;
-    Ok(document.jobs)
+/// Where the app looks for a downloaded FFmpeg: the platform's local data folder, whatever
+/// store the GUI uses, so a scratch data dir doesn't hide an installed copy.
+pub fn tools_dir() -> Result<PathBuf> {
+    Ok(project_dirs()?.data_local_dir().join("tools"))
 }
 
-pub fn save_queue(jobs: &[EncodeRequest]) -> Result<()> {
-    write_json(
-        &data_path("queue.json")?,
-        &QueueDocument {
-            version: SCHEMA_VERSION,
-            jobs: jobs.to_vec(),
-        },
-    )
-}
-
-fn data_path(file_name: &str) -> Result<PathBuf> {
-    let project = ProjectDirs::from("org", "CarbonDisc", "Carbon Disc").ok_or_else(|| {
+fn project_dirs() -> Result<ProjectDirs> {
+    ProjectDirs::from("org", "CarbonDisc", "Carbon Disc").ok_or_else(|| {
         Error::InvalidRequest("the operating system has no application data directory".into())
-    })?;
-    Ok(project.data_local_dir().join(file_name))
+    })
 }
 
 fn validate_version(version: u32) -> Result<()> {
@@ -148,6 +196,29 @@ fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_store_round_trips_and_an_ephemeral_one_keeps_nothing() {
+        let dir = std::env::temp_dir().join(format!("carbon-disc-store-{}", std::process::id()));
+        let store = Store::at(dir.clone());
+        let preset = CustomPreset {
+            name: "Mine".into(),
+            description: String::new(),
+            settings: crate::EncodeSettings::default(),
+        };
+        store
+            .save_presets(std::slice::from_ref(&preset))
+            .expect("save presets");
+        assert_eq!(
+            store.load_presets().expect("load presets"),
+            vec![preset.clone()]
+        );
+        let _ = std::fs::remove_dir_all(dir);
+
+        let ephemeral = Store::ephemeral();
+        ephemeral.save_presets(&[preset]).expect("ephemeral save");
+        assert!(ephemeral.load_presets().expect("ephemeral load").is_empty());
+    }
 
     #[test]
     fn rejects_future_schema_versions() {
