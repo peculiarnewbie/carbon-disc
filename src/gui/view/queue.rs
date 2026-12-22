@@ -69,6 +69,7 @@ fn save_bar(s: &App, k: &Kit) -> El {
     };
     bar.child(
         row()
+            .key("save-actions")
             .gap(8.0)
             .center_y()
             .child(spacer())
