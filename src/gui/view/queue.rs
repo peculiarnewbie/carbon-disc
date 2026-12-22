@@ -54,12 +54,6 @@ fn save_bar(s: &App, k: &Kit) -> El {
                     )
                     .child(Button::new("Browse…").on_press(App::browse_output).build(k)),
             );
-        if source.output_taken() {
-            bar = bar.child(hint(
-                k,
-                "A file with this name already exists. You'll be asked before it is replaced.",
-            ));
-        }
     }
     let blocker = s.queue_blocker();
     let start_hint = if s.jobs.iter().any(|job| job.state == JobState::Queued) {
@@ -67,6 +61,10 @@ fn save_bar(s: &App, k: &Kit) -> El {
     } else {
         "Encode this video now"
     };
+    let taken = s
+        .source
+        .as_ref()
+        .is_some_and(|source| source.output_taken());
     bar.child(
         row()
             .key("save-actions")
@@ -93,6 +91,13 @@ fn save_bar(s: &App, k: &Kit) -> El {
                     .key("start-encode"),
             ),
     )
+    // Below the buttons: it comes from a background check, and must not move them mid-click.
+    .children(taken.then(|| {
+        hint(
+            k,
+            "A file with this name already exists. You'll be asked before it is replaced.",
+        )
+    }))
 }
 
 /// The projected output size, as sure as the measurement behind it allows.

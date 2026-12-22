@@ -153,11 +153,13 @@ impl Harness {
         let rt = app(engine.clone(), Store::ephemeral(), Some(input))
             .headless_runtime((1360.0, 900.0), Env::new(true, 1.0));
         let mut harness = Harness { rt, engine, folder };
-        harness.wait_for("the probe and the output suggestion", |s| {
-            s.source.as_ref().is_some_and(|source| {
-                !source.output.text.is_empty()
-                    && s.preview.picture == super::preview::Picture::Frame
-            })
+        // Encoders are found on their own thread; until then the queue buttons are disabled.
+        harness.wait_for("the probe, the encoders and the output suggestion", |s| {
+            matches!(s.encoders, Encoders::Ready(_))
+                && s.source.as_ref().is_some_and(|source| {
+                    !source.output.text.is_empty()
+                        && s.preview.picture == super::preview::Picture::Frame
+                })
         });
         harness
     }
@@ -339,6 +341,24 @@ fn an_existing_output_needs_confirmation() {
         0,
         "add doesn't start"
     );
+}
+
+#[test]
+fn the_existing_file_hint_does_not_move_the_buttons() {
+    let mut h = Harness::opened("steady");
+    let before = h.rt.find("start-encode");
+    let output = h.output();
+    h.wait_for("the first look for an existing file", |s| {
+        s.source
+            .as_ref()
+            .is_some_and(|source| source.output_status.is_some())
+    });
+    h.rt.update(|s, _| {
+        s.source.as_mut().expect("a source is open").output_status = Some((output, true));
+    });
+    h.rt.frame(1.0 / 60.0);
+    assert!(h.source().output_taken());
+    assert_eq!(h.rt.find("start-encode"), before);
 }
 
 #[test]
