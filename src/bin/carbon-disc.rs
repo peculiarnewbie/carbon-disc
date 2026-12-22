@@ -1,3 +1,6 @@
+// A GUI program on Windows: no console window opens beside the app. Debug builds keep it.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 use std::path::PathBuf;
 
 use carbon_disc::{MediaEngine, engine::ffmpeg::FfmpegEngine};
@@ -20,7 +23,24 @@ struct Args {
     rune: Vec<String>,
 }
 
+/// Prints to the terminal the app was started from, if any: without this, `--help`, `--probe`
+/// and `--capabilities` would say nothing in a Windows terminal. Redirected output works anyway.
+#[cfg(windows)]
+fn attach_parent_console() {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn AttachConsole(process_id: u32) -> i32;
+    }
+    const ATTACH_PARENT_PROCESS: u32 = u32::MAX;
+    // SAFETY: a plain Win32 call without pointers; it fails harmlessly without a parent console.
+    unsafe {
+        AttachConsole(ATTACH_PARENT_PROCESS);
+    }
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    #[cfg(windows)]
+    attach_parent_console();
     let args = Args::parse();
     if let Some(path) = args.probe {
         let info = FfmpegEngine::default().probe(&path)?;

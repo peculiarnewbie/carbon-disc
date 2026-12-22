@@ -33,4 +33,14 @@ jobs:
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libxkbcommon-dev libwayland-dev
       - run: cargo build --release
+      - name: Check the Windows build opens no console but still prints
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $exe = "target/release/carbon-disc.exe"
+          $bytes = [IO.File]::ReadAllBytes((Resolve-Path $exe))
+          $subsystem = [BitConverter]::ToUInt16($bytes, [BitConverter]::ToInt32($bytes, 0x3c) + 0x5c)
+          if ($subsystem -ne 2) { throw "expected the GUI subsystem (2), got $subsystem" }
+          $version = & $exe --version | Out-String
+          if ($version -notmatch "^carbon-disc \d") { throw "--version printed '$version'" }
       - run: cargo test

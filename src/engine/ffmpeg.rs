@@ -28,6 +28,20 @@ pub struct FfmpegEngine {
     ffprobe: PathBuf,
 }
 
+/// A command that runs one of the tools without flashing a console window on Windows, where a
+/// GUI program's console children otherwise each open their own.
+fn tool_command(program: &Path) -> Command {
+    #[cfg_attr(not(windows), expect(unused_mut))]
+    let mut command = Command::new(program);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    command
+}
+
 /// `ffmpeg`/`ffprobe` sitting in `dir`, matching the platform's executable suffix.
 fn tool_beside(dir: &Path, name: &str) -> Option<PathBuf> {
     let file = if cfg!(windows) {
@@ -423,7 +437,7 @@ impl FfmpegEngine {
         if encoder.is_vaapi() && !Path::new("/dev/dri/renderD128").exists() {
             return false;
         }
-        let mut command = Command::new(&self.ffmpeg);
+        let mut command = tool_command(&self.ffmpeg);
         command.args(["-hide_banner", "-loglevel", "error"]);
         if encoder.is_vaapi() {
             command.args(["-vaapi_device", "/dev/dri/renderD128"]);
@@ -500,7 +514,7 @@ impl FfmpegEngine {
             format!("0:{}", track.source_index).into(),
         ]);
         args.push(path.clone().into_os_string());
-        let output = Command::new(&self.ffmpeg)
+        let output = tool_command(&self.ffmpeg)
             .args(args)
             .stdin(Stdio::null())
             .stderr(Stdio::piped())
@@ -532,7 +546,7 @@ impl FfmpegEngine {
                 |stem| format!("{}.ass", stem.to_string_lossy()),
             ),
         )?;
-        let mut child = Command::new(&self.ffmpeg)
+        let mut child = tool_command(&self.ffmpeg)
             .args(Self::build_args(
                 request,
                 output,
@@ -603,7 +617,7 @@ impl FfmpegEngine {
     /// Sums the encoded video packet sizes in a sample output, so video bytes can
     /// be separated from passthrough audio muxed into the same file.
     fn video_packet_bytes(&self, path: &Path) -> Result<u64> {
-        let output = Command::new(&self.ffprobe)
+        let output = tool_command(&self.ffprobe)
             .args([
                 "-v",
                 "error",
@@ -690,7 +704,7 @@ impl MediaEngine for FfmpegEngine {
     }
 
     fn capabilities(&self) -> Result<EngineCapabilities> {
-        let output = Command::new(&self.ffmpeg)
+        let output = tool_command(&self.ffmpeg)
             .args(["-hide_banner", "-encoders"])
             .output()
             .map_err(|source| {
@@ -727,7 +741,7 @@ impl MediaEngine for FfmpegEngine {
     }
 
     fn probe(&self, path: &Path) -> Result<MediaInfo> {
-        let output = Command::new(&self.ffprobe)
+        let output = tool_command(&self.ffprobe)
             .args([
                 "-v",
                 "error",
@@ -765,7 +779,7 @@ impl MediaEngine for FfmpegEngine {
                 "preview position must be a positive time".into(),
             ));
         }
-        let mut child = Command::new(&self.ffmpeg)
+        let mut child = tool_command(&self.ffmpeg)
             .args(Self::preview_args(
                 path,
                 at_secs,
@@ -834,7 +848,7 @@ impl MediaEngine for FfmpegEngine {
     ) -> Result<CropMargins> {
         let mut combined: Option<CropMargins> = None;
         for fraction in [0.1, 0.3, 0.5, 0.7, 0.9] {
-            let output = Command::new(&self.ffmpeg)
+            let output = tool_command(&self.ffmpeg)
                 .args(Self::crop_detect_args(path, duration_secs * fraction))
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
@@ -981,7 +995,7 @@ impl MediaEngine for FfmpegEngine {
             request,
             &format!("carbon-disc-burn-{}.ass", std::process::id()),
         )?;
-        let mut child = Command::new(&self.ffmpeg)
+        let mut child = tool_command(&self.ffmpeg)
             .args(Self::build_args(
                 request,
                 temporary.path(),
